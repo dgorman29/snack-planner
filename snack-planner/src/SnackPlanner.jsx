@@ -16,7 +16,6 @@ const KEY_CORE = "snackplan:core:v1";       // archived weeks + exposure counts 
 const KEY_LIBRARY = "snackplan:library:v1"; // recipes; its own key so it can be shared with other households
 const KEY_WEEK = "snackplan:week:v1";       // this week: suggestions, picks, prepped, list state
 const KEY_NEXT = "snackplan:nextweek:v1";   // next week's plan, made ahead; becomes "this week" on Monday
-const KEY_HAVE = "snackplan:pantry:v1";     // ingredients we always have at home
 const KEY_FRIDGE = "snackplan:fridge:v1";   // leftovers in the fridge, and the ones eaten or tossed
 const KEY_STAPLES = "snackplan:staples:v1"; // things bought often, added to the shopping list on demand
 
@@ -637,12 +636,14 @@ function buildList(snacks) {
           qty: qty,
           unparsed: qty == null && item.qty ? [String(item.qty)] : [],
           from: [s.title],
+          ids: [s.id],
         });
       } else {
         const row = map.get(key);
         if (qty != null) row.qty = (row.qty || 0) + qty;
         else if (item.qty) row.unparsed.push(String(item.qty));
         if (!row.from.includes(s.title)) row.from.push(s.title);
+        if (!row.ids.includes(s.id)) row.ids.push(s.id);
       }
     }
   }
@@ -864,7 +865,6 @@ function SnackPlannerApp({ household, userId, onHouseholdChange, onSignOut }) {
   const [nextWeek, setNextWeek] = useState(() => emptyWeek(nextWeekId()));
   const [listView, setListView] = useState(loadListView); // shopping list filters, per device
   const [planWhich, setPlanWhich] = useState("this"); // which week the Week tab (and Library buttons) plan: "this" | "next"
-  const [pantry, setPantry] = useState([]);
   const [staples, setStaples] = useState([]); // { id, name, section }: regular buys, shared by the household
   const [fridge, setFridge] = useState(emptyFridge); // { items: leftovers in the fridge, gone: eaten/tossed }
   const [now, setNow] = useState(() => Date.now()); // ticks so fridge ages and colors stay current
@@ -882,12 +882,11 @@ function SnackPlannerApp({ household, userId, onHouseholdChange, onSignOut }) {
     (async () => {
       if (!supabaseConfigured) setStorageOk(false);
       const hid = household.id;
-      const [core, storedLib, storedWeek, storedNext, have, storedFridge, storedStaples] = await Promise.all([
+      const [core, storedLib, storedWeek, storedNext, storedFridge, storedStaples] = await Promise.all([
         loadKey(hid, KEY_CORE, null),
         loadKey(hid, KEY_LIBRARY, null),
         loadKey(hid, KEY_WEEK, null),
         loadKey(hid, KEY_NEXT, null),
-        loadKey(hid, KEY_HAVE, []),
         loadKey(hid, KEY_FRIDGE, null),
         loadKey(hid, KEY_STAPLES, []),
       ]);
@@ -925,9 +924,8 @@ function SnackPlannerApp({ household, userId, onHouseholdChange, onSignOut }) {
       setLibrary(lib);
       setWeeks(wks);
       setExposures(core?.exposures || computeExposures(wks));
-      setWeek(cur || emptyWeek(thisWeekId));
-      setNextWeek(nxt);
-      setPantry(Array.isArray(have) ? have : []);
+      setWeek(upgradeMarks(cur || emptyWeek(thisWeekId), lib));
+      setNextWeek(upgradeMarks(nxt, lib));
       setStaples(Array.isArray(storedStaples) ? storedStaples : []);
       setFridge({
         items: Array.isArray(storedFridge?.items) ? storedFridge.items : [],
@@ -952,7 +950,6 @@ function SnackPlannerApp({ household, userId, onHouseholdChange, onSignOut }) {
   useEffect(() => { if (ready) saveKey(household.id, KEY_LIBRARY, library); }, [library, ready]);
   useEffect(() => { if (ready) saveKey(household.id, KEY_WEEK, week); }, [week, ready]);
   useEffect(() => { if (ready) saveKey(household.id, KEY_NEXT, nextWeek); }, [nextWeek, ready]);
-  useEffect(() => { if (ready) saveKey(household.id, KEY_HAVE, pantry); }, [pantry, ready]);
   useEffect(() => { if (ready) saveKey(household.id, KEY_FRIDGE, fridge); }, [fridge, ready]);
   useEffect(() => { if (ready) saveKey(household.id, KEY_STAPLES, staples); }, [staples, ready]);
 
@@ -1410,7 +1407,7 @@ function SnackPlannerApp({ household, userId, onHouseholdChange, onSignOut }) {
               </span>
             )}
             {tab === "list" && shopLists.some((l) => listView.show.includes(l.id) && hasListItems(l)) && (
-              <button onClick={() => copyList(shopLists, listView, pantry, flash)} className="btn-plain shadow-sticker-sm text-sm shrink-0">
+              <button onClick={() => copyList(shopLists, listView, flash)} className="btn-plain shadow-sticker-sm text-sm shrink-0">
                 <Copy size={15} /> Copy
               </button>
             )}
@@ -1458,7 +1455,7 @@ function SnackPlannerApp({ household, userId, onHouseholdChange, onSignOut }) {
         {tab === "list" && (
           <ShoppingView
             lists={shopLists} view={listView} setView={setListView}
-            pantry={pantry} setPantry={setPantry} onMoveIngredient={moveIngredientSection}
+            onMoveIngredient={moveIngredientSection}
             staples={staples} setStaples={setStaples} sectionMemory={sectionMemory}
             onGoToWeek={(which) => { if (which === "this" || which === "next") setPlanWhich(which); setTab("week"); }}
           />
@@ -2151,25 +2148,61 @@ function saveListView(v) {
 
 const hasListItems = (entry) => entry.snacks.length > 0 || (entry.week.manual || []).length > 0;
 
+/* A tick or "have it" mark on a recipe ingredient is stored per week as the ids of
+   the recipes it covered when it was made (week.checked / week.have: key -> ids).
+   It stops counting as soon as a recipe outside that set needs the ingredient, so
+   adding a recipe brings the row back: you may need a second can. Removing a recipe
+   keeps it. Marks saved before this were plain `true`; upgradeMarks converts them on
+   load, and until then they count as covering everything. */
+const markIds = (mark) => (Array.isArray(mark) ? mark : []);
+const covers = (mark, ids) => mark === true || ids.every((id) => markIds(mark).includes(id));
+
+function setMark(marks, key, ids) {
+  const next = { ...(marks || {}) };
+  if (ids) next[key] = ids;
+  else delete next[key];
+  return next;
+}
+
+function upgradeMarks(w, library) {
+  const rows = new Map(buildList(chosenOf(w, library, poolOf(w, library))).rows.map((r) => [r.key, r]));
+  const fix = (marks) => Object.fromEntries(Object.entries(marks || {}).flatMap(([k, v]) =>
+    Array.isArray(v) ? [[k, v]] : v && rows.has(k) ? [[k, rows.get(k).ids]] : []));
+  return { ...w, checked: fix(w.checked), have: fix(w.have) };
+}
+
 /* The shopping list is one combined list over the visible weeks. Ticks, "have it"
-   and hand-added items are still stored per week (so they roll over with the week
-   and survive a week being hidden): a combined row is ticked when every visible week
-   that needs it has it ticked, and ticking it ticks it in each of those weeks. */
-function combineLists(lists, view, pantrySet) {
+   and hand-added items are still stored per week (so they survive a week being
+   hidden, and nothing carries into a new week): a combined row is ticked when every
+   visible week that needs it has it ticked, and ticking it ticks it in each of them. */
+function combineLists(lists, view) {
   const visible = lists.filter((l) => view.show.includes(l.id));
   const { rows, grouped } = buildList(visible.flatMap((l) => l.snacks));
-  const keysOf = new Map(visible.map((l) => [l.id, new Set(buildList(l.snacks).rows.map((r) => r.key))]));
-  const weeksFor = (row) => visible.filter((l) => keysOf.get(l.id).has(row.key));
-  const isChecked = (row) => weeksFor(row).every((l) => !!l.week.checked?.[row.key]);
-  const isHave = (row) => pantrySet.has(normName(row.name)) || weeksFor(row).some((l) => !!l.week.have?.[row.key]);
+  const rowsOf = new Map(visible.map((l) => [l.id, new Map(buildList(l.snacks).rows.map((r) => [r.key, r]))]));
+  const weeksFor = (row) => visible.filter((l) => rowsOf.get(l.id).has(row.key));
+  const idsIn = (l, row) => rowsOf.get(l.id).get(row.key).ids;
+  const marked = (field) => (row) => weeksFor(row).every((l) => covers(l.week[field]?.[row.key], idsIn(l, row)));
+  const isChecked = marked("checked");
+  const isHave = marked("have");
+  // For a row that was ticked or marked "have it" before a recipe was added: the
+  // titles of the recipes its mark doesn't cover yet.
+  const titleOf = new Map(visible.flatMap((l) => l.snacks.map((s) => [s.id, s.title])));
+  const neededAgainFor = (row) => {
+    const ws = weeksFor(row);
+    const markOf = (l) => [...markIds(l.week.checked?.[row.key]), ...markIds(l.week.have?.[row.key])];
+    if (!ws.some((l) => markOf(l).length)) return [];
+    const titles = new Set();
+    for (const l of ws) for (const id of idsIn(l, row)) if (!markOf(l).includes(id)) titles.add(titleOf.get(id));
+    return [...titles].filter(Boolean);
+  };
   const manual = visible.flatMap((l) => (l.week.manual || []).map((m) => ({ ...m, list: l })));
   const recipeCount = new Set(visible.flatMap((l) => l.snacks.map((s) => s.id))).size;
-  return { visible, rows, grouped, weeksFor, isChecked, isHave, manual, recipeCount };
+  return { visible, rows, grouped, weeksFor, idsIn, isChecked, isHave, neededAgainFor, manual, recipeCount };
 }
 
 // The still-to-buy items of the visible weeks, copied as plain text.
-async function copyList(lists, view, pantry, flash) {
-  const { visible, grouped, isChecked, isHave, manual } = combineLists(lists, view, new Set(pantry));
+async function copyList(lists, view, flash) {
+  const { visible, grouped, isChecked, isHave, manual } = combineLists(lists, view);
   const lines = [`Shopping list — ${visible.map((l) => prettyWeek(l.week.id)).join(" and ")}`, ""];
   for (const sec of SECTIONS) {
     const items = (grouped[sec] || []).filter((r) => !isHave(r) && !isChecked(r));
@@ -2416,9 +2449,8 @@ function DragHandle({ label, section, onStart, onStep }) {
   );
 }
 
-function ShoppingView({ lists, view, setView, pantry, setPantry, staples, setStaples, sectionMemory, onGoToWeek, onMoveIngredient }) {
-  const pantrySet = useMemo(() => new Set(pantry), [pantry]);
-  const { visible, rows, grouped, weeksFor, isChecked, isHave, manual, recipeCount } = combineLists(lists, view, pantrySet);
+function ShoppingView({ lists, view, setView, staples, setStaples, sectionMemory, onGoToWeek, onMoveIngredient }) {
+  const { visible, rows, grouped, weeksFor, idsIn, isChecked, isHave, neededAgainFor, manual, recipeCount } = combineLists(lists, view);
   const [showHave, setShowHave] = useState(false);
   const [draft, setDraft] = useState("");
   const [draftSection, setDraftSection] = useState("produce");
@@ -2433,17 +2465,15 @@ function ShoppingView({ lists, view, setView, pantry, setPantry, staples, setSta
     update({ ...view, show: on ? view.show.filter((x) => x !== id) : lists.map((l) => l.id).filter((x) => x === id || view.show.includes(x)) });
   }
 
-  function toggleCheck(row) {
-    const on = !isChecked(row);
-    for (const l of weeksFor(row)) l.setWeek((w) => ({ ...w, checked: { ...w.checked, [row.key]: on } }));
+  // Marking records the recipes the row covers right now; unmarking clears it.
+  function toggleMark(field, row, on) {
+    for (const l of weeksFor(row)) {
+      const ids = on ? idsIn(l, row) : null;
+      l.setWeek((w) => ({ ...w, [field]: setMark(w[field], row.key, ids) }));
+    }
   }
-
-  function toggleHave(row) {
-    const n = normName(row.name);
-    const on = !isHave(row);
-    for (const l of weeksFor(row)) l.setWeek((w) => ({ ...w, have: { ...w.have, [row.key]: on } }));
-    setPantry((p) => (on ? [...new Set([...p, n])] : p.filter((x) => x !== n)));
-  }
+  const toggleCheck = (row) => toggleMark("checked", row, !isChecked(row));
+  const toggleHave = (row) => toggleMark("have", row, !isHave(row));
 
   // Hand-added items go to the earliest week shown.
   function addManual() {
@@ -2546,6 +2576,7 @@ function ShoppingView({ lists, view, setView, pantry, setPantry, staples, setSta
                 )}
                 {items.map((r) => {
                   const done = isChecked(r);
+                  const again = done ? [] : neededAgainFor(r);
                   return (
                     <div key={r.key} data-drag-row className="flex items-center min-h-[52px] pl-1 pr-1.5" style={dimmed(`row:${r.key}`)}>
                       <DragHandle label={r.name} section={sec}
@@ -2557,7 +2588,10 @@ function ShoppingView({ lists, view, setView, pantry, setPantry, staples, setSta
                           {rowLabel(r)}
                         </span>
                         {r.from.length > 1 && (
-                          <span className="text-xs font-bold text-muted">for {r.from.length} recipes</span>
+                          <span className="text-xs font-bold text-muted block">for {r.from.length} recipes</span>
+                        )}
+                        {again.length > 0 && (
+                          <span className="text-xs font-extrabold text-berry block">needed again for {again.join(", ")}</span>
                         )}
                       </div>
                       <button onClick={() => toggleHave(r)} className="min-h-[44px] px-2.5 text-xs font-extrabold text-muted shrink-0">
