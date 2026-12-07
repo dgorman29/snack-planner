@@ -2,6 +2,9 @@
 
 Newest first. Add an entry for every user-visible or infrastructure change.
 
+## 2026-12-07
+- Shopping list: "have it" and ticks now cover only the recipes planned when you tapped them, so adding a recipe that needs the same ingredient brings the row back ("needed again for <recipe>"). "have it" no longer saves to the household pantry, which had been hiding those ingredients in every later week; `snackplan:pantry:v1` is no longer used. Old `true` marks are converted on load.
+
 ## 2026-11-24
 - Staples on the List tab: a household-wide list of things bought most weeks. Save or remove staples, change a staple's section, and put one ("Add") or all ("Add all") on the shopping list as hand-added items; "On list" takes one back off, and "In recipes" marks staples a planned recipe already covers. Stored in a new `snackplan:staples:v1` key; no migration needed.
 

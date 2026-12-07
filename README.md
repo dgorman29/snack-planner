@@ -23,7 +23,7 @@ the Supabase CLI expects to run at the repo root (where `supabase/` lives),
 while `npm`/Vite commands run one level down, inside `snack-planner/`.
 
 Storage model: each household keeps a few JSON blobs (recipe library,
-history, this and next week's plans, pantry list) — same shape as the
+history, this and next week's plans, staples, fridge) — same shape as the
 original `window.storage` version — as rows in
 `household_data(household_id, key, value jsonb)`. See `docs/ARCHITECTURE.md`.
 
