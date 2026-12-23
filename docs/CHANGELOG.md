@@ -3,6 +3,7 @@
 Newest first. Add an entry for every user-visible or infrastructure change.
 
 ## 2026-12-23
+- Fixed ingredient amounts that aren't numbers ("a pinch", "to taste") going missing from the cooking view, recipe cards and the Edit form's ingredient lines; they showed only on the shopping list. Scaled up in the cooking view they read "a pinch ×2".
 - Plan a recipe as a double or triple batch: 1× / 2× / 3× on the Tonight card, the "Dinner for <day>" sheet, selected snack cards and the Library's "Which day?" picker. The shopping list multiplies that recipe's quantities and names it in the summary line ("Chili ×2"), cards and tiles show a ×2/×3 badge, and the cooking view opens at the planned size. Stored as a `scale` map on each week; no migration needed.
 
 ## 2026-12-07

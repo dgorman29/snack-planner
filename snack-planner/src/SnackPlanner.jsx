@@ -667,8 +667,11 @@ function rowLabel(row) {
 }
 
 // One ingredient as a line of text: "2 tbsp olive oil".
+// An amount that isn't a number ("a pinch", "to taste") is kept as written.
 function ingredientLine(i) {
-  return [i.qty != null ? fmtQty(parseQty(i.qty)) : "", i.unit, i.name].filter(Boolean).join(" ");
+  const q = parseQty(i.qty);
+  const amount = q != null ? fmtQty(q) : i.qty != null ? String(i.qty).trim() : "";
+  return [amount, i.unit, i.name].filter(Boolean).join(" ");
 }
 
 // Parse "one ingredient per line" text. Lines that match an existing
@@ -2145,7 +2148,7 @@ function CookingScreen({ snack, startedAt, initialScale = 1, onFinish, onLater, 
                 const q = parseQty(i.qty);
                 return (
                   <li key={n} className="text-[15px] font-bold leading-snug">
-                    {ingredientLine(scale === 1 || q == null ? i : { ...i, qty: q * scale })}
+                    {ingredientLine(scale === 1 || !i.qty ? i : { ...i, qty: q != null ? q * scale : `${i.qty} ×${scale}` })}
                   </li>
                 );
               })}
