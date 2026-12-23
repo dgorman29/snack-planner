@@ -2,6 +2,9 @@
 
 Newest first. Add an entry for every user-visible or infrastructure change.
 
+## 2026-12-23
+- Plan a recipe as a double or triple batch: 1× / 2× / 3× on the Tonight card, the "Dinner for <day>" sheet, selected snack cards and the Library's "Which day?" picker. The shopping list multiplies that recipe's quantities and names it in the summary line ("Chili ×2"), cards and tiles show a ×2/×3 badge, and the cooking view opens at the planned size. Stored as a `scale` map on each week; no migration needed.
+
 ## 2026-12-07
 - Shopping list: "have it" and ticks now cover only the recipes planned when you tapped them, so adding a recipe that needs the same ingredient brings the row back ("needed again for <recipe>"). "have it" no longer saves to the household pantry, which had been hiding those ingredients in every later week; `snackplan:pantry:v1` is no longer used. Old `true` marks are converted on load.
 
