@@ -624,9 +624,12 @@ function fmtQty(n) {
 function buildList(snacks) {
   const map = new Map();
   for (const s of snacks) {
+    const x = s._scale || 1; // planned as a double or triple batch
     for (const item of s.ingredients || []) {
       const key = `${normName(item.name)}|${(item.unit || "").toLowerCase()}`;
-      const qty = parseQty(item.qty);
+      const raw = parseQty(item.qty);
+      const qty = raw == null ? null : raw * x;
+      const text = item.qty && x > 1 ? `${item.qty} ×${x}` : item.qty;
       if (!map.has(key)) {
         map.set(key, {
           key,
@@ -634,14 +637,14 @@ function buildList(snacks) {
           unit: item.unit || "",
           section: SECTIONS.includes(item.section) ? item.section : guessSection(item.name),
           qty: qty,
-          unparsed: qty == null && item.qty ? [String(item.qty)] : [],
+          unparsed: qty == null && item.qty ? [String(text)] : [],
           from: [s.title],
           ids: [s.id],
         });
       } else {
         const row = map.get(key);
         if (qty != null) row.qty = (row.qty || 0) + qty;
-        else if (item.qty) row.unparsed.push(String(item.qty));
+        else if (item.qty) row.unparsed.push(String(text));
         if (!row.from.includes(s.title)) row.from.push(s.title);
         if (!row.ids.includes(s.id)) row.ids.push(s.id);
       }
@@ -664,8 +667,11 @@ function rowLabel(row) {
 }
 
 // One ingredient as a line of text: "2 tbsp olive oil".
+// An amount that isn't a number ("a pinch", "to taste") is kept as written.
 function ingredientLine(i) {
-  return [i.qty != null ? fmtQty(parseQty(i.qty)) : "", i.unit, i.name].filter(Boolean).join(" ");
+  const q = parseQty(i.qty);
+  const amount = q != null ? fmtQty(q) : i.qty != null ? String(i.qty).trim() : "";
+  return [amount, i.unit, i.name].filter(Boolean).join(" ");
 }
 
 // Parse "one ingredient per line" text. Lines that match an existing
@@ -828,12 +834,27 @@ const emptyWeek = (id) => ({
   checked: {},
   have: {},
   manual: [],
+  scale: {},     // recipe id -> 2 or 3 when it's planned as a double or triple batch (missing = 1x)
 });
+
+// How many batches of a recipe a week plans: 1, 2 or 3.
+const scaleOf = (w, id) => w.scale?.[id] || 1;
+
+// Forget the batch size of recipes leaving the week.
+function dropScale(w, ids) {
+  if (!w.scale || !ids.some((id) => id in w.scale)) return w;
+  const scale = { ...w.scale };
+  for (const id of ids) delete scale[id];
+  return { ...w, scale };
+}
+
+// A recipe as the shopping list sees it: with the week's batch size attached.
+const withScale = (w) => (s) => (scaleOf(w, s.id) > 1 ? { ...s, _scale: scaleOf(w, s.id) } : s);
 
 // Take a recipe out of a week entirely: chosen, prepped, and any dinner day it held.
 function withoutRecipe(w, id) {
   return {
-    ...w,
+    ...dropScale(w, [id]),
     dinners: Object.fromEntries(Object.entries(w.dinners || {}).filter(([, v]) => v !== id)),
     selected: w.selected.filter((x) => x !== id),
     prepped: w.prepped.filter((x) => x !== id),
@@ -1060,10 +1081,20 @@ function SnackPlannerApp({ household, userId, onHouseholdChange, onSignOut }) {
     }
   }
 
+  // Plan a recipe as a single, double or triple batch for the week being planned.
+  function setRecipeScale(id, x) {
+    setPlan((w) => {
+      const scale = { ...(w.scale || {}) };
+      if (x > 1) scale[id] = x;
+      else delete scale[id];
+      return { ...w, scale };
+    });
+  }
+
   function toggleSelected(snack) {
     setPlan((w) => {
       const has = w.selected.includes(snack.id);
-      return { ...w, selected: has ? w.selected.filter((x) => x !== snack.id) : [...w.selected, snack.id],
+      return { ...(has ? dropScale(w, [snack.id]) : w), selected: has ? w.selected.filter((x) => x !== snack.id) : [...w.selected, snack.id],
                prepped: has ? w.prepped.filter((x) => x !== snack.id) : w.prepped };
     });
     // A generated idea earns its place in the library the moment it's chosen.
@@ -1273,14 +1304,21 @@ function SnackPlannerApp({ household, userId, onHouseholdChange, onSignOut }) {
 
   // Put a dinner on a day (replacing whatever was there). It joins `selected` so
   // the shopping list and Log pick it up like any other chosen recipe.
-  function assignDinner(day, snack) {
+  // `scale` (from the Library's day picker) sets the batch size as it's added.
+  function assignDinner(day, snack, scale) {
     setPlan((w) => {
       const dinners = { ...(w.dinners || {}), [day]: snack.id };
       const prev = (w.dinners || {})[day];
       let next = { ...w, dinners };
+      if (scale) {
+        const sc = { ...(w.scale || {}) };
+        if (scale > 1) sc[snack.id] = scale;
+        else delete sc[snack.id];
+        next = { ...next, scale: sc };
+      }
       if (!next.selected.includes(snack.id)) next = { ...next, selected: [...next.selected, snack.id] };
       if (prev && prev !== snack.id && !Object.values(dinners).includes(prev)) {
-        next = { ...next, selected: next.selected.filter((x) => x !== prev), prepped: next.prepped.filter((x) => x !== prev) };
+        next = { ...dropScale(next, [prev]), selected: next.selected.filter((x) => x !== prev), prepped: next.prepped.filter((x) => x !== prev) };
       }
       return redateDinners(next);
     });
@@ -1294,7 +1332,7 @@ function SnackPlannerApp({ household, userId, onHouseholdChange, onSignOut }) {
       delete dinners[day];
       return Object.values(dinners).includes(prev)
         ? redateDinners({ ...w, dinners })
-        : { ...w, dinners, selected: w.selected.filter((x) => x !== prev), prepped: w.prepped.filter((x) => x !== prev) };
+        : { ...dropScale(w, [prev]), dinners, selected: w.selected.filter((x) => x !== prev), prepped: w.prepped.filter((x) => x !== prev) };
     });
   }
 
@@ -1304,7 +1342,7 @@ function SnackPlannerApp({ household, userId, onHouseholdChange, onSignOut }) {
     setPlan((w) => {
       const ids = new Set(Object.values(w.dinners || {}));
       return {
-        ...w,
+        ...dropScale(w, [...ids]),
         dinners: {},
         selected: w.selected.filter((x) => !ids.has(x)),
         prepped: w.prepped.filter((x) => !ids.has(x)),
@@ -1353,8 +1391,8 @@ function SnackPlannerApp({ household, userId, onHouseholdChange, onSignOut }) {
   const goingBad = fridge.items.filter((i) => fridgeLevel(i.cookedAt, now) === "bad").length;
 
   const shopLists = [
-    { id: "this", label: "This week", snacks: selectedSnacks, week, setWeek },
-    { id: "next", label: "Next week", snacks: nextSelected, week: nextWeek, setWeek: setNextWeek },
+    { id: "this", label: "This week", snacks: selectedSnacks.map(withScale(week)), week, setWeek },
+    { id: "next", label: "Next week", snacks: nextSelected.map(withScale(nextWeek)), week: nextWeek, setWeek: setNextWeek },
   ];
 
   if (!ready) {
@@ -1446,7 +1484,7 @@ function SnackPlannerApp({ household, userId, onHouseholdChange, onSignOut }) {
             onBuild={buildWeek} onToggleSelect={toggleSelected} onTogglePrepped={togglePrepped}
             onStartCooking={isNext ? null : startCooking}
             onAssignDinner={assignDinner} onClearDinner={clearDinner} onFillDinners={fillDinners}
-            onClearDinnersWeek={clearDinnersWeek}
+            onClearDinnersWeek={clearDinnersWeek} onScale={setRecipeScale}
             onGoToLibrary={() => setTab("library")}
             selectedCount={plan.selected.length} onGoToList={() => setTab("list")}
           />
@@ -1492,6 +1530,7 @@ function SnackPlannerApp({ household, userId, onHouseholdChange, onSignOut }) {
       {cooking && library.some((s) => s.id === cooking.id) && (
         <CookingScreen
           snack={library.find((s) => s.id === cooking.id)} startedAt={cooking.startedAt}
+          initialScale={scaleOf(week, cooking.id)}
           onFinish={finishCooking} onLater={cookLater} onSaveMethod={updateLibrarySnack}
         />
       )}
@@ -1541,7 +1580,7 @@ function SnackPlannerApp({ household, userId, onHouseholdChange, onSignOut }) {
 function WeekView({
   mode, setMode, planWhich, setPlanWhich, week, setWeek, pool, busy, library, dinnerLibrary,
   onBuild, onToggleSelect, onTogglePrepped, onStartCooking, onAssignDinner, onClearDinner, onFillDinners,
-  onClearDinnersWeek, onGoToLibrary, selectedCount, onGoToList,
+  onClearDinnersWeek, onScale, onGoToLibrary, selectedCount, onGoToList,
 }) {
   const isNext = planWhich === "next";
   // "Chosen" filters the snack list, but sits up here beside the week pills so the
@@ -1585,14 +1624,14 @@ function WeekView({
         <DinnersView
           week={week} isNext={isNext} library={library} dinnerLibrary={dinnerLibrary}
           onAssign={onAssignDinner} onClear={onClearDinner} onFill={onFillDinners}
-          onClearWeek={onClearDinnersWeek}
+          onClearWeek={onClearDinnersWeek} onScale={onScale}
           onTogglePrepped={onTogglePrepped} onStartCooking={onStartCooking} onGoToLibrary={onGoToLibrary}
         />
       ) : (
         <SnacksView
           week={week} isNext={isNext} setWeek={setWeek} pool={snackPool} chosen={chosen} chosenOnly={chosenOnly} busy={busy}
           onBuild={onBuild} onToggleSelect={onToggleSelect} onTogglePrepped={onTogglePrepped}
-          onStartCooking={onStartCooking}
+          onStartCooking={onStartCooking} onScale={onScale}
         />
       )}
 
@@ -1612,11 +1651,34 @@ function WeekView({
   );
 }
 
+/* ---- batch size: plan a recipe as a double or triple batch */
+
+// 1x / 2x / 3x, as on the cooking screen. Multiplies the recipe's ingredients on
+// the shopping list and opens the cooking screen at that size.
+function ScalePicker({ value, onChange, label = "Batch" }) {
+  return (
+    <div className="flex items-center gap-1.5" role="group" aria-label={`${label} size`}>
+      <span className="text-xs font-extrabold mr-auto pr-1">{label}</span>
+      {/* Not <Pill>: its butter "on" colour vanishes on the butter Tonight card and sheet header. */}
+      {[1, 2, 3].map((x) => (
+        <button key={x} onClick={() => onChange(x)} aria-pressed={value === x}
+                className={`min-h-[44px] min-w-[44px] px-3 rounded-full border-2 border-ink text-[13px] font-extrabold ${
+                  value === x ? "bg-berry text-white shadow-sticker-sm" : "bg-white"
+                }`}>
+          {x}×
+        </button>
+      ))}
+    </div>
+  );
+}
+
+const ScaleChip = ({ x }) => (x > 1 ? <span className="chip bg-white border-2 border-ink">×{x}</span> : null);
+
 /* ---- dinners: Tonight card, one tile per weekday, and a picker */
 
 const TILE_BG = ["bg-peach", "bg-mint", "bg-butter"];
 
-function DinnersView({ week, isNext, library, dinnerLibrary, onAssign, onClear, onFill, onClearWeek, onTogglePrepped, onStartCooking, onGoToLibrary }) {
+function DinnersView({ week, isNext, library, dinnerLibrary, onAssign, onClear, onFill, onClearWeek, onScale, onTogglePrepped, onStartCooking, onGoToLibrary }) {
   const [pickDay, setPickDay] = useState(null); // weekday being filled or swapped
   const [confirmClear, setConfirmClear] = useState(false);
   const byId = useMemo(() => new Map(library.map((s) => [s.id, s])), [library]);
@@ -1680,6 +1742,7 @@ function DinnersView({ week, isNext, library, dinnerLibrary, onAssign, onClear, 
                 <h2 className="font-display text-2xl font-semibold leading-tight">{s.title}</h2>
                 <div className="flex items-center gap-2 flex-wrap mt-1.5 text-xs font-extrabold">
                   {!!cookMinutes(s) && <span className="inline-flex items-center gap-1"><Clock size={12} /> {cookMinutes(s)} min</span>}
+                  <ScaleChip x={scaleOf(week, s.id)} />
                   {cookedNote(s)}
                 </div>
               </div>
@@ -1689,6 +1752,7 @@ function DinnersView({ week, isNext, library, dinnerLibrary, onAssign, onClear, 
                 <path d="M26 35c0-6 4-10 10-10 0 6-4 10-10 10z" fill="#9BCFA8" /><path d="M26 35l7-7" />
               </svg>
             </div>
+            {!cooked && <ScalePicker value={scaleOf(week, s.id)} onChange={(x) => onScale(s.id, x)} />}
             <div className="flex gap-2">
               <button onClick={() => setPickDay(tonight)} className="btn-plain flex-1">Swap dinner</button>
               {cooked ? (
@@ -1742,6 +1806,7 @@ function DinnersView({ week, isNext, library, dinnerLibrary, onAssign, onClear, 
               </button>
               <div className="mt-auto text-xs font-extrabold flex items-center gap-1.5 flex-wrap">
                 {cookedNote(s) || (!!cookMinutes(s) && <span>{cookMinutes(s)} min</span>)}
+                <ScaleChip x={scaleOf(week, s.id)} />
               </div>
             </article>
           );
@@ -1775,7 +1840,7 @@ function DinnersView({ week, isNext, library, dinnerLibrary, onAssign, onClear, 
       >
         {pickDay !== null && (
           <DinnerPicker
-            dinners={dinnerLibrary} week={week} day={pickDay} current={dinnerOf(pickDay)}
+            dinners={dinnerLibrary} week={week} day={pickDay} current={dinnerOf(pickDay)} onScale={onScale}
             onPick={(s) => { onAssign(pickDay, s); setPickDay(null); }}
             onClear={() => { onClear(pickDay); setPickDay(null); }}
             onGoToLibrary={() => { setPickDay(null); onGoToLibrary(); }}
@@ -1786,7 +1851,7 @@ function DinnersView({ week, isNext, library, dinnerLibrary, onAssign, onClear, 
   );
 }
 
-function DinnerPicker({ dinners, week, day, current, onPick, onClear, onGoToLibrary }) {
+function DinnerPicker({ dinners, week, day, current, onScale, onPick, onClear, onGoToLibrary }) {
   if (!dinners.length) {
     return (
       <div className="text-center">
@@ -1808,6 +1873,13 @@ function DinnerPicker({ dinners, week, day, current, onPick, onClear, onGoToLibr
 
   return (
     <div className="space-y-2.5">
+      {current && (
+        <div className="sticker bg-butter px-4 py-3 mb-1">
+          <p className="font-display text-base font-semibold leading-tight mb-2">{current.title}</p>
+          <ScalePicker value={scaleOf(week, current.id)} onChange={(x) => onScale(current.id, x)} label="How much to make" />
+          <p className="text-xs font-bold text-muted mt-2">Or pick a different dinner below.</p>
+        </div>
+      )}
       {sorted.map((s) => {
         const pd = plannedDay(s.id);
         const isCurrent = current && current.id === s.id;
@@ -1842,7 +1914,7 @@ function DinnerPicker({ dinners, week, day, current, onPick, onClear, onGoToLibr
 
 // `pool` is already snacks only; `chosen` and `chosenOnly` come from WeekView,
 // which shows the Chosen pill beside the week pills.
-function SnacksView({ week, isNext, setWeek, pool, chosen, chosenOnly, busy, onBuild, onToggleSelect, onTogglePrepped, onStartCooking }) {
+function SnacksView({ week, isNext, setWeek, pool, chosen, chosenOnly, busy, onBuild, onToggleSelect, onTogglePrepped, onStartCooking, onScale }) {
   const [tierFilter, setTierFilter] = useState([]);
 
   const base = chosenOnly ? chosen : pool;
@@ -1907,6 +1979,7 @@ function SnacksView({ week, isNext, setWeek, pool, chosen, chosenOnly, busy, onB
             onSelect={() => onToggleSelect(s)}
             onPrepped={() => onTogglePrepped(s.id)}
             onStartCooking={onStartCooking && (() => onStartCooking(s.id))}
+            scale={scaleOf(week, s.id)} onScale={(x) => onScale(s.id, x)}
           />
         ))}
       </div>
@@ -1930,7 +2003,7 @@ function SnacksView({ week, isNext, setWeek, pool, chosen, chosenOnly, busy, onB
   );
 }
 
-function SnackCard({ snack, selected, prepped, onSelect, onPrepped, onStartCooking }) {
+function SnackCard({ snack, selected, prepped, onSelect, onPrepped, onStartCooking, scale = 1, onScale }) {
   const [open, setOpen] = useState(false);
   const avg = avgScore(snack);
   const last = lastVerdict(snack);
@@ -1959,6 +2032,7 @@ function SnackCard({ snack, selected, prepped, onSelect, onPrepped, onStartCooki
                   : cookMinutes(snack) ? `${cookMinutes(snack)} min` : (TIERS[snack.tier]?.label.toLowerCase() || "no prep time")}
               </span>
               {hasTag(snack, DINNER_TAG) && <TagChip />}
+              {selected && <ScaleChip x={scale} />}
               {last && (
                 <>
                   <span>·</span>
@@ -1994,6 +2068,9 @@ function SnackCard({ snack, selected, prepped, onSelect, onPrepped, onStartCooki
                   <Link2 size={12} /> recipe
                 </a>
               )}
+              {selected && onScale && !prepped && (
+                <div className="mt-3"><ScalePicker value={scale} onChange={onScale} /></div>
+              )}
             </div>
           )}
 
@@ -2014,11 +2091,11 @@ function SnackCard({ snack, selected, prepped, onSelect, onPrepped, onStartCooki
 
 // Full-screen recipe with the ingredients first. The only ways out are Finished
 // (records the time) and Cook Later (forgets the start).
-function CookingScreen({ snack, startedAt, onFinish, onLater, onSaveMethod }) {
+function CookingScreen({ snack, startedAt, initialScale = 1, onFinish, onLater, onSaveMethod }) {
   const [now, setNow] = useState(Date.now());
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState(null);
-  const [scale, setScale] = useState(1); // 1x, 2x or 3x the ingredient quantities
+  const [scale, setScale] = useState(initialScale); // 1x, 2x or 3x the ingredient quantities; starts at the planned batch size
   const [awake] = useState(loadAwake);
   useWakeLock(awake);
 
@@ -2071,7 +2148,7 @@ function CookingScreen({ snack, startedAt, onFinish, onLater, onSaveMethod }) {
                 const q = parseQty(i.qty);
                 return (
                   <li key={n} className="text-[15px] font-bold leading-snug">
-                    {ingredientLine(scale === 1 || q == null ? i : { ...i, qty: q * scale })}
+                    {ingredientLine(scale === 1 || !i.qty ? i : { ...i, qty: q != null ? q * scale : `${i.qty} ×${scale}` })}
                   </li>
                 );
               })}
@@ -2197,7 +2274,9 @@ function combineLists(lists, view) {
   };
   const manual = visible.flatMap((l) => (l.week.manual || []).map((m) => ({ ...m, list: l })));
   const recipeCount = new Set(visible.flatMap((l) => l.snacks.map((s) => s.id))).size;
-  return { visible, rows, grouped, weeksFor, idsIn, isChecked, isHave, neededAgainFor, manual, recipeCount };
+  // "Chili ×2" for each recipe planned as a bigger batch, so bigger amounts make sense.
+  const scaled = [...new Set(visible.flatMap((l) => l.snacks.filter((s) => s._scale > 1).map((s) => `${s.title} ×${s._scale}`)))];
+  return { visible, rows, grouped, weeksFor, idsIn, isChecked, isHave, neededAgainFor, manual, recipeCount, scaled };
 }
 
 // The still-to-buy items of the visible weeks, copied as plain text.
@@ -2450,7 +2529,7 @@ function DragHandle({ label, section, onStart, onStep }) {
 }
 
 function ShoppingView({ lists, view, setView, staples, setStaples, sectionMemory, onGoToWeek, onMoveIngredient }) {
-  const { visible, rows, grouped, weeksFor, idsIn, isChecked, isHave, neededAgainFor, manual, recipeCount } = combineLists(lists, view);
+  const { visible, rows, grouped, weeksFor, idsIn, isChecked, isHave, neededAgainFor, manual, recipeCount, scaled } = combineLists(lists, view);
   const [showHave, setShowHave] = useState(false);
   const [draft, setDraft] = useState("");
   const [draftSection, setDraftSection] = useState("produce");
@@ -2544,6 +2623,7 @@ function ShoppingView({ lists, view, setView, staples, setStaples, sectionMemory
       </div>
       <p className="mb-4 px-1 text-[13px] font-extrabold text-muted">
         {recipeCount} recipe{recipeCount === 1 ? "" : "s"}
+        {scaled.length > 0 && ` · ${scaled.join(", ")}`}
         {view.hideBought && boughtCount > 0 && ` · ${boughtCount} bought item${boughtCount === 1 ? "" : "s"} hidden`}
       </p>
 
@@ -2832,6 +2912,7 @@ function LibraryView({ library, onAdd, onRemove, onUpdate, week, isNext, selecte
   const [sheet, setSheet] = useState(null); // "url" | "manual"
   const [editing, setEditing] = useState(null); // snack being edited
   const [dayFor, setDayFor] = useState(null); // dinner waiting for a day
+  const [dayScale, setDayScale] = useState(1); // batch size to plan it at
   const [url, setUrl] = useState("");
   const [importDinner, setImportDinner] = useState(false);
   const [importError, setImportError] = useState(null);
@@ -2952,7 +3033,7 @@ function LibraryView({ library, onAdd, onRemove, onUpdate, week, isNext, selecte
             key={s.id} snack={s}
             inWeek={(selectedIds || []).includes(s.id)} isNext={isNext}
             onToggleInWeek={() => (
-              hasTag(s, DINNER_TAG) && !(selectedIds || []).includes(s.id) ? setDayFor(s) : onToggleInWeek(s)
+              hasTag(s, DINNER_TAG) && !(selectedIds || []).includes(s.id) ? (setDayScale(1), setDayFor(s)) : onToggleInWeek(s)
             )}
             onToggleTag={() => onToggleTag(s.id, DINNER_TAG)}
             onCookNow={() => onCookNow(s.id)}
@@ -2977,12 +3058,17 @@ function LibraryView({ library, onAdd, onRemove, onUpdate, week, isNext, selecte
       <Sheet open={!!dayFor} onClose={() => setDayFor(null)} title={isNext ? "Which day next week?" : "Which day?"}>
         {dayFor && (
           <div className="space-y-2.5">
+            <div className="mb-1"><ScalePicker value={dayScale} onChange={setDayScale} label="How much to make" /></div>
             {DINNER_DAYS.map((d) => {
               const info = dayInfo(week.id, d);
               const current = library.find((s) => s.id === (week.dinners || {})[d]);
               return (
                 <button key={d}
-                        onClick={() => { onAssignDinner(d, dayFor); flash(`Added ${dayFor.title} to ${info.long}`); setDayFor(null); }}
+                        onClick={() => {
+                          onAssignDinner(d, dayFor, dayScale);
+                          flash(`Added ${dayFor.title}${dayScale > 1 ? ` ×${dayScale}` : ""} to ${info.long}`);
+                          setDayFor(null);
+                        }}
                         className="sticker w-full text-left px-4 py-3 flex items-center gap-3">
                   <span className="bg-peach border-2 border-ink rounded-full px-2.5 py-0.5 font-display text-sm font-semibold shrink-0">
                     {info.short} {info.date}
